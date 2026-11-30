@@ -12,7 +12,18 @@ st.set_page_config(page_title="Calidad del aire en Colombia", page_icon="🌫️
                    initial_sidebar_state="expanded")
 sns.set_theme(style="whitegrid")
 
-RUTA_DATOS = Path(__file__).parent / "dataset.csv"
+
+def buscar_csv() -> Path:
+    """Usa dataset.csv; si no existe, el único CSV que haya junto a app.py (el original de datos.gov.co)."""
+    carpeta = Path(__file__).parent
+    por_defecto = carpeta / "dataset.csv"
+    if por_defecto.exists():
+        return por_defecto
+    otros = sorted(carpeta.glob("*.csv"))
+    return otros[0] if otros else por_defecto
+
+
+RUTA_DATOS = buscar_csv()
 URL_DATOS = "https://www.datos.gov.co/Ambiente-y-Desarrollo-Sostenible/Calidad-Del-Aire-En-Colombia-Promedio-Anual-/kekd-7v7h"
 LIMITE_ANUAL = 25   # Resolución 2254 de 2017 (µg/m³ por año)
 GUIA_OMS = 5        # Guía de la OMS 2021 (µg/m³ por año)
@@ -105,7 +116,7 @@ def cargar_datos(marca_archivo):
     crudo = pd.read_csv(RUTA_DATOS, thousands=",")
     faltan = [c for c in COLUMNAS if c not in crudo.columns]
     if faltan:
-        raise ValueError("Faltan estas columnas en dataset.csv: " + ", ".join(faltan))
+        raise ValueError(f"Faltan estas columnas en {RUTA_DATOS.name}: " + ", ".join(faltan))
     sin_dup = crudo.drop_duplicates().copy()
     sin_dup["dep_clave"] = sin_dup["Nombre del Departamento"].map(normalizar)
     # nombre que ve el usuario: la escritura más frecuente de cada departamento
@@ -175,7 +186,7 @@ try:
     marca = RUTA_DATOS.stat().st_mtime
     pm, calidad = cargar_datos(marca)
 except FileNotFoundError:
-    st.error("No encuentro dataset.csv. Debe estar en la misma carpeta que app.py "
+    st.error("No encuentro el archivo de datos (dataset.csv). Debe estar en la misma carpeta que app.py "
              f"(es el CSV de Calidad del Aire en Colombia, promedio anual, de datos.gov.co: {URL_DATOS}).")
     st.stop()
 except ValueError as e:
@@ -199,10 +210,16 @@ anio_pico = int(serie_anual.idxmax())
 anio_ini, anio_fin = int(pm["Año"].min()), int(pm["Año"].max())
 v_pico, v_fin = serie_anual.max(), serie_anual.loc[anio_fin]
 baja = v_fin < v_pico
-corte95 = pm["Promedio"].quantile(0.95)
-top5 = pm[pm["Promedio"] >= corte95]
-pct_indic_top = (top5["Tipo de Estación"] == "Indicativa").mean() * 100
-rep_top = top5["Representatividad Temporal"].mean()
+top3 = pm.nlargest(3, "Promedio")
+top3_ind = top3[top3["Tipo de Estación"] == "Indicativa"]
+if len(top3_ind) > 0 and top3_ind["Representatividad Temporal"].mean() < 75:
+    frase_picos = (f"Los tres valores más altos ({num(top3['Promedio'].min(), 1)} a {num(top3['Promedio'].max(), 1)} "
+                   f"µg/m³) tienen una particularidad: {len(top3_ind)} vienen de estaciones indicativas que midieron "
+                   f"apenas el {num(top3_ind['Representatividad Temporal'].mean(), 0)} % del año, así que no "
+                   "representan un año completo.")
+else:
+    frase_picos = (f"Los tres valores más altos van de {num(top3['Promedio'].min(), 1)} a "
+                   f"{num(top3['Promedio'].max(), 1)} µg/m³.")
 pr = pruebas_globales(marca)
 
 # ---------------------------------------------------------------------- encabezado
@@ -415,6 +432,26 @@ else:
             f"cada tipo de estación (las fijas cubren en promedio {num(pr['rep_fija'], 0)} % del año y las "
             f"indicativas {num(pr['rep_indic'], 0)} %)."
         )
+    elif sig and any(robustas):
+        mantiene, pierde = [], []
+        if not np.isnan(pr["p75"]):
+            frase = "al comparar solo registros con buena cobertura del año"
+            if pr["p75"] < 0.05:
+                mantiene.append(frase + f" (aunque ahí hay apenas {num(pr['n_i75'])} registros de indicativas, "
+                                        "así que pesa poco)")
+            else:
+                pierde.append(frase)
+        if not np.isnan(pr["p_est"]):
+            frase = "al contar cada estación una sola vez"
+            (mantiene if pr["p_est"] < 0.05 else pierde).append(frase)
+        st.info(
+            f"A primera vista la diferencia probablemente no es casualidad ({fmt_p(pr['p'])}), pero las pruebas de "
+            f"robustez no coinciden: se mantiene {' y '.join(mantiene)}, y desaparece {' y '.join(pierde)}. "
+            f"Las fijas cubren en promedio {num(pr['rep_fija'], 0)} % del año y las indicativas "
+            f"{num(pr['rep_indic'], 0)} %. Con esto no alcanza para decir que el aire sea distinto entre los dos "
+            "tipos de estación, ni que todo se deba a **cómo se mide**: la lectura prudente es que la diferencia "
+            "es frágil y hay que tomarla con cuidado."
+        )
     elif sig:
         st.info(
             f"A primera vista la diferencia probablemente no es casualidad ({fmt_p(pr['p'])}), pero deja de "
@@ -481,9 +518,7 @@ El {num(pct_oms, 1)} % de los registros cumple la guía de la OMS ({GUIA_OMS} µ
 supera los {META_15} µg/m³. El {num(pct_excede, 0)} % pasa el límite nacional de {LIMITE_ANUAL} µg/m³.
 
 **¿Qué significa?** Cumplir la norma colombiana no es lo mismo que tener aire sano: el límite colombiano
-({LIMITE_ANUAL}) es {num(LIMITE_ANUAL / GUIA_OMS)} veces la guía de la OMS ({GUIA_OMS}). {frase_tendencia} Entre el
-5 % de registros más altos, el {num(pct_indic_top, 0)} % viene de estaciones indicativas, que cubren en promedio
-el {num(rep_top, 0)} % del año; por eso esos valores no representan un año completo.
+({LIMITE_ANUAL}) es {num(LIMITE_ANUAL / GUIA_OMS)} veces la guía de la OMS ({GUIA_OMS}). {frase_tendencia} {frase_picos}
 
 **¿Qué recomendaría?** Primero, comparar solo estaciones con al menos 75 % de cobertura antes de rankear
 ciudades. Segundo, ampliar el monitoreo en la Orinoquía y la Amazonía: en el análisis previo (Tarea 3) casi no
